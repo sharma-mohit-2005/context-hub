@@ -33,6 +33,16 @@ def build_server(store: Store | None = None, **mcp_kwargs) -> MCPServer:
     def _source(source: str | None) -> str:
         return (source or os.environ.get("CONTEXT_HUB_SOURCE") or "unknown").strip()
 
+    def _slug(workspace: str | None, path: str | None) -> str:
+        if workspace:
+            return workspace
+        if path:
+            ws = store.resolve_path(path)
+            if ws is None:
+                raise StoreError(f"No workspace is mapped to `{path}`. Pass `workspace`, or map the folder with create_workspace.")
+            return ws.slug
+        raise StoreError("Pass `workspace` (a slug) or `path` (a folder mapped to a workspace).")
+
     @mcp.tool()
     def list_workspaces() -> list[dict]:
         """List all workspaces (projects and ongoing tasks), most recently active first."""
@@ -75,8 +85,8 @@ def build_server(store: Store | None = None, **mcp_kwargs) -> MCPServer:
         return store.upsert_workspace(slug, name, kind, description, path).to_dict()
 
     @mcp.tool()
-    def add_entry(workspace: str, type: str, content: str, source: str | None = None,
-                  tags: list[str] | None = None) -> dict:
+    def add_entry(type: str, content: str, workspace: str | None = None, path: str | None = None,
+                  source: str | None = None, tags: list[str] | None = None) -> dict:
         """Save one piece of durable context to a workspace.
 
         type: one of decision, fact, preference, todo, progress, note.
@@ -86,10 +96,11 @@ def build_server(store: Store | None = None, **mcp_kwargs) -> MCPServer:
           todo       - open work; close it later with update_entry(status="done")
           progress   - what got done
           note       - anything else worth keeping
+        Give `workspace` (slug) or `path` (a folder; its mapped workspace is used).
         source: which tool/model is writing, e.g. "claude-code", "opencode/kimi".
         """
         try:
-            return store.add_entry(workspace, type, content, _source(source), tags).to_dict()
+            return store.add_entry(_slug(workspace, path), type, content, _source(source), tags).to_dict()
         except StoreError as e:
             return {"error": str(e)}
 
@@ -103,14 +114,15 @@ def build_server(store: Store | None = None, **mcp_kwargs) -> MCPServer:
             return {"error": str(e)}
 
     @mcp.tool()
-    def log_session(workspace: str, summary: str, source: str | None = None,
+    def log_session(summary: str, workspace: str | None = None, path: str | None = None,
+                    source: str | None = None,
                     decisions: list[str] | None = None, todos: list[str] | None = None,
                     done_todo_ids: list[int] | None = None) -> dict:
         """Hand off at the end of a session, in one call: a 2-5 sentence summary of what was
         done and where it stands, plus new decisions, new todos, and ids of todos completed.
-        The next agent (in any tool) reads this first."""
+        The next agent (in any tool) reads this first. Give `workspace` (slug) or `path`."""
         try:
-            r = store.log_session(workspace, summary, _source(source), decisions, todos, done_todo_ids)
+            r = store.log_session(_slug(workspace, path), summary, _source(source), decisions, todos, done_todo_ids)
             return {
                 "session_id": r["session"].id,
                 "added": [e.to_dict() for e in r["added"]],
@@ -137,6 +149,11 @@ def build_server(store: Store | None = None, **mcp_kwargs) -> MCPServer:
                 + "\n\nYou are picking up this work. Briefly confirm what you understand the "
                   "current state to be, then ask what to do next.")
 
+    @mcp.custom_route("/health", methods=["GET"])
+    async def health(request):
+        from starlette.responses import JSONResponse
+        return JSONResponse({"ok": True})
+
     return mcp
 
 
@@ -162,8 +179,12 @@ def build_http_app(host: str = "127.0.0.1", token: str | None = None, public_url
 
         public_url = public_url.rstrip("/")
         oauth_store = OAuthStore(store.db_path)
+        env_password = os.environ.get("CONTEXT_HUB_OWNER_PASSWORD")
+        if env_password and not oauth_store.check_owner_password(env_password):
+            oauth_store.set_owner_password(env_password)  # first boot, or the secret was changed
         if not oauth_store.has_owner_password():
-            raise SystemExit("Set an owner password first: context-hub set-password")
+            raise SystemExit("Set an owner password first: context-hub set-password "
+                             "(or the CONTEXT_HUB_OWNER_PASSWORD env var on a server)")
         provider = ContextHubOAuthProvider(oauth_store, public_url, static_token=token)
         auth = AuthSettings(
             issuer_url=public_url,
@@ -186,7 +207,10 @@ def build_http_app(host: str = "127.0.0.1", token: str | None = None, public_url
     if token:
         class BearerAuth(BaseHTTPMiddleware):
             async def dispatch(self, request, call_next):
-                if request.headers.get("authorization") != f"Bearer {token}":
+                import hmac
+                if request.url.path == "/health":
+                    return await call_next(request)
+                if not hmac.compare_digest(request.headers.get("authorization", "").encode(), f"Bearer {token}".encode()):
                     return JSONResponse({"error": "unauthorized"}, status_code=401)
                 return await call_next(request)
 

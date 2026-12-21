@@ -1,0 +1,16 @@
+# Continuous SQLite replication to any S3-compatible bucket (Cloudflare R2, MinIO, AWS S3).
+# Values come from environment variables (see entrypoint.sh / README "Deploy").
+dbs:
+  - path: ${CONTEXT_HUB_DB}
+    replicas:
+      - type: s3
+        bucket: ${LITESTREAM_BUCKET}
+        path: ${LITESTREAM_PATH}
+        endpoint: ${LITESTREAM_ENDPOINT}
+        region: auto
+        access-key-id: ${LITESTREAM_ACCESS_KEY_ID}
+        secret-access-key: ${LITESTREAM_SECRET_ACCESS_KEY}
+        force-path-style: true
+        sync-interval: 1s
+        snapshot-interval: 24h
+        retention: 168h

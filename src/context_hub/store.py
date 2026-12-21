@@ -81,10 +81,46 @@ def _now() -> str:
     return datetime.now(timezone.utc).isoformat(timespec="seconds")
 
 
+_WINDOWS_PATH = re.compile(r"^[a-zA-Z]:[\\/]|^\\\\")
+_DRIVE_ROOT = re.compile(r"[a-z]:/")
+
+
+def absolute_path(path: str | os.PathLike) -> str:
+    """Resolve a path on the machine the agent runs on, before it is sent anywhere."""
+    return str(Path(path).expanduser().resolve())
+
+
 def normalize_path(path: str | os.PathLike) -> str:
-    p = Path(path).expanduser().resolve()
-    s = str(p)
-    return s.lower() if os.name == "nt" else s
+    """Canonical key for a folder, by string alone.
+
+    The store may run on a Linux server while agents send Windows paths, so this never
+    touches the server's filesystem: Windows paths get forward slashes and lower case
+    (Windows paths are case-insensitive), POSIX paths stay case-sensitive.
+    """
+    s = str(path).strip()
+    if _WINDOWS_PATH.match(s):
+        s = s.replace("\\", "/").lower()
+    lead = "//" if s.startswith("//") else ""  # UNC share
+    s = lead + re.sub(r"/{2,}", "/", s[len(lead):])
+    if s.endswith("/") and s not in ("/", lead) and not _DRIVE_ROOT.fullmatch(s):
+        s = s.rstrip("/")
+    return s
+
+
+def _parents(key: str) -> list[str]:
+    """`key` and each parent folder, nearest first: `d:/a/b`, `d:/a`, `d:/`."""
+    out = [key]
+    while True:
+        cur = out[-1]
+        if cur == "/" or _DRIVE_ROOT.fullmatch(cur):
+            return out
+        head, sep, _ = cur.rpartition("/")
+        if not sep or head in ("", "/") and cur.startswith("//"):
+            return out
+        nxt = "/" if head == "" else head + "/" if re.fullmatch(r"[a-z]:", head) else head
+        if nxt == cur:
+            return out
+        out.append(nxt)
 
 
 def slugify(text: str) -> str:
@@ -204,11 +240,11 @@ class Store:
 
     def resolve_path(self, path: str) -> Workspace | None:
         """Find the workspace mapped to `path` or its nearest mapped parent folder."""
-        p = Path(normalize_path(path))
         rows = self.conn.execute("SELECT path, workspace_id FROM workspace_paths").fetchall()
-        mapped = {r["path"]: r["workspace_id"] for r in rows}
-        for candidate in [p, *p.parents]:
-            ws_id = mapped.get(str(candidate))
+        # Normalize stored keys too, so rows written by older versions still match.
+        mapped = {normalize_path(r["path"]): r["workspace_id"] for r in rows}
+        for candidate in _parents(normalize_path(path)):
+            ws_id = mapped.get(candidate)
             if ws_id is not None:
                 row = self.conn.execute("SELECT * FROM workspaces WHERE id = ?", (ws_id,)).fetchone()
                 return self._to_ws(row)

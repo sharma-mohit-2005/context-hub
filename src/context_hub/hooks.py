@@ -12,7 +12,8 @@ import sys
 from pathlib import Path
 
 from .briefing import render_briefing
-from .store import Store
+from .remote import RemoteError, call_json, call_tool, remote_url
+from .store import Store, absolute_path
 
 MAX_CAPTURE_CHARS = 1500
 
@@ -71,23 +72,41 @@ def summarize_transcript(transcript_path: str) -> str | None:
     )
 
 
-def session_start(store: Store) -> int:
+def _briefing_for(store: Store | None, cwd: str) -> str | None:
+    if remote_url():
+        text = call_tool("get_context", {"path": absolute_path(cwd)}, timeout=10)
+        return None if text.startswith(("No workspace", "Error")) else text
+    ws = store.resolve_path(cwd)
+    return render_briefing(store, ws) if ws else None
+
+
+def session_start(store: Store | None) -> int:
     data = _read_input()
     cwd = data.get("cwd")
     if not cwd:
         return 0
-    ws = store.resolve_path(cwd)
-    if ws:
+    briefing = _briefing_for(store, cwd)
+    if briefing:
         print("<shared-context source=\"context-hub\">")
-        print(render_briefing(store, ws))
+        print(briefing)
         print("</shared-context>")
     return 0
 
 
-def session_end(store: Store, source: str = "claude-code") -> int:
+def session_end(store: Store | None, source: str = "claude-code") -> int:
     data = _read_input()
     cwd, transcript = data.get("cwd"), data.get("transcript_path")
     if not cwd or not transcript:
+        return 0
+    if remote_url():
+        summary = summarize_transcript(transcript)
+        if summary:
+            try:
+                call_json("add_entry", {"type": "session", "content": summary, "path": absolute_path(cwd),
+                                        "source": f"{source} (auto)"}, timeout=10)
+            except RemoteError as e:
+                if "No workspace is mapped" not in str(e):
+                    raise
         return 0
     ws = store.resolve_path(cwd)
     if not ws:
@@ -98,7 +117,7 @@ def session_end(store: Store, source: str = "claude-code") -> int:
     return 0
 
 
-def run(name: str, store: Store, source: str) -> int:
+def run(name: str, store: Store | None, source: str) -> int:
     try:
         if name == "session-start":
             return session_start(store)

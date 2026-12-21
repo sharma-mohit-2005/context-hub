@@ -87,3 +87,29 @@ def test_hooks(store, tmp_path, monkeypatch, capsys):
     assert "Add a health check endpoint" in sess.content
     assert "Added GET /health" in sess.content
     assert sess.source == "claude-code (auto)"
+
+
+@pytest.mark.parametrize("raw, key, parents", [
+    (r"D:\AI Engineer\context-hub\src", "d:/ai engineer/context-hub/src",
+     ["d:/ai engineer/context-hub/src", "d:/ai engineer/context-hub", "d:/ai engineer", "d:/"]),
+    ("d:/ai engineer/context-hub/", "d:/ai engineer/context-hub", None),
+    ("D:\\", "d:/", ["d:/"]),
+    ("/home/U/proj/", "/home/U/proj", ["/home/U/proj", "/home/U", "/home", "/"]),
+    ("/", "/", ["/"]),
+    ("\\\\srv\\share\\x", "//srv/share/x", None),
+])
+def test_path_keys_are_platform_independent(raw, key, parents):
+    from context_hub.store import _parents, normalize_path
+    assert normalize_path(raw) == key
+    if parents:
+        assert _parents(key) == parents
+
+
+def test_windows_paths_resolve_on_any_os(store):
+    # A server on Linux must match the Windows paths agents send, including old-style rows.
+    store.conn.execute("INSERT INTO workspace_paths(path, workspace_id) VALUES (?, ?)",
+                       (r"d:\ai engineer\old", store.upsert_workspace("old").id))
+    store.upsert_workspace("new", path=r"D:\AI Engineer\New")
+    assert store.resolve_path(r"D:\AI Engineer\old\src").slug == "old"
+    assert store.resolve_path("d:/ai engineer/new/a/b").slug == "new"
+    assert store.resolve_path(r"D:\AI Engineer") is None

@@ -20,6 +20,38 @@ def _ws_from(store: Store, args) -> str:
     return ws.slug
 
 
+REMOTE_COMMANDS = ("init", "ls", "get", "add", "done", "search", "hook")
+
+
+def _run_remote(args) -> int:
+    """The CLI against a deployed server (CONTEXT_HUB_URL), through its MCP tools."""
+    from .remote import call_json, call_tool
+    from .store import absolute_path
+
+    cwd = absolute_path(os.getcwd())
+    if args.cmd == "init":
+        ws = call_json("create_workspace", {"slug": args.slug, "name": args.name, "kind": args.kind or "project",
+                                            "description": args.description,
+                                            "path": None if args.no_path else cwd})
+        print(f"Workspace '{ws['slug']}' ({ws['kind']}) mapped to: {', '.join(ws['paths']) or '(no folder)'}")
+    elif args.cmd == "ls":
+        for ws in call_json("list_workspaces", {}):
+            print(f"{ws['slug']:24} {ws['kind']:8} {ws['updated_at'][:16]}  {ws['name']}")
+    elif args.cmd == "get":
+        print(call_tool("get_context", {"workspace": args.workspace, "path": None if args.workspace else cwd}))
+    elif args.cmd == "add":
+        e = call_json("add_entry", {"type": args.type, "content": args.content, "workspace": args.workspace,
+                                    "path": None if args.workspace else cwd, "source": args.source})
+        print(f"#{e['id']} {e['type']} saved to {e['workspace']}")
+    elif args.cmd == "done":
+        e = call_json("update_entry", {"id": args.id, "status": "superseded" if args.superseded else "done"})
+        print(f"#{e['id']} -> {e['status']}")
+    elif args.cmd == "search":
+        for e in call_json("search_context", {"query": args.query, "workspace": args.workspace}):
+            print(json.dumps(e, ensure_ascii=False))
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     # Windows consoles default to a legacy code page; briefings contain any text.
     for stream in (sys.stdout, sys.stderr):
@@ -27,7 +59,8 @@ def main(argv: list[str] | None = None) -> int:
             stream.reconfigure(encoding="utf-8")
 
     p = argparse.ArgumentParser(prog="context-hub", description="Shared context for all your AI agents.")
-    p.add_argument("--db", help="SQLite file (default: $CONTEXT_HUB_DB or ~/.context-hub/context.db)")
+    p.add_argument("--db", help="SQLite file (default: $CONTEXT_HUB_DB or ~/.context-hub/context.db)."
+                   " Without it, CONTEXT_HUB_URL sends commands to a deployed server instead.")
     sub = p.add_subparsers(dest="cmd", required=True)
 
     s = sub.add_parser("serve", help="Run the MCP server (stdio by default)")
@@ -107,6 +140,25 @@ def main(argv: list[str] | None = None) -> int:
         else:
             print(f"Revoked {oauth.revoke_client(args.client_id)} tokens.")
         return 0
+
+    if args.cmd == "serve" and not args.db:
+        from .remote import remote_url
+        if remote_url():  # forward this machine's agents to the deployed server
+            from .proxy import build_proxy_server
+            build_proxy_server(remote_url(), os.environ.get("CONTEXT_HUB_TOKEN")).run("stdio")
+            return 0
+
+    if args.cmd in REMOTE_COMMANDS and not args.db:
+        from .remote import RemoteError, remote_url
+        if remote_url():
+            if args.cmd == "hook":
+                from .hooks import run
+                return run(args.name, None, args.source)
+            try:
+                return _run_remote(args)
+            except RemoteError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 1
 
     store = Store(args.db)
     try:

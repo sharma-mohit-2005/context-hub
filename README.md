@@ -6,8 +6,9 @@ One shared work-context store for every AI agent you use. Work on a project in C
 then open OpenCode, Hermes or Claude Desktop, and the new agent already knows the project's
 decisions, open todos, your preferences, and where the last session left off.
 
-It is an **MCP server** backed by one local SQLite file (`~/.context-hub/context.db`), so
-any MCP-capable harness can read and write the same context.
+It is an **MCP server** backed by one SQLite file, so any MCP-capable harness can read and
+write the same context. Run it locally (`~/.context-hub/context.db`), or
+[deploy it](#deploy-flyio--cloudflare-r2) so your phone, claude.ai and ChatGPT share it too.
 
 ```
  Claude Code ─┐                     ┌─ workspaces  (projects + ongoing tasks: job-hunting, email…)
@@ -174,6 +175,55 @@ Clients send `Authorization: Bearer <token>` to `http://<host>:8765/mcp`. The se
 non-local host with neither a token nor `--public-url`. With `--public-url`, the static token
 is accepted alongside OAuth.
 
+## Deploy (Fly.io + Cloudflare R2)
+
+One always-on server that every device and app shares, at $0 a month on Fly's Free plan
+(a card is required to unlock its monthly allowance; this server uses about half of it).
+
+```
+ laptop: Claude Code / OpenCode / Hermes ─ stdio ─> context-hub serve ─┐   CONTEXT_HUB_URL +
+         hooks, CLI ───────────────────────────────────────────────────┤   CONTEXT_HUB_TOKEN
+ claude.ai (web, mobile), ChatGPT ──────────────── OAuth ──────────────┤
+                                                                       ▼
+                         Fly.io machine (suspends when idle, resumes in < 1 s)
+                         context-hub  +  SQLite on a 1 GB volume
+                                │  Litestream: every change within ~1 s
+                                ▼
+                         Cloudflare R2 bucket (restored from on boot)
+```
+
+**Run the wizard.** It walks you through every step only you can do: Fly login,
+R2 bucket and token, owner password, copying your laptop's context into R2, deploying,
+pointing your tools at the server, and adding the claude.ai connector.
+
+```bash
+bash deploy/setup-fly.sh
+```
+
+It saves non-secret values and the R2 keys/access token to `.env` (git-ignored) so you can
+re-run it; the owner password is stored only as a Fly secret.
+
+**How the pieces fit**
+
+- `Dockerfile`: Python + context-hub + [Litestream](https://litestream.io).
+  [`deploy/entrypoint.sh`](deploy/entrypoint.sh) restores the DB from the bucket when the disk is
+  empty, then runs the server under Litestream. A lost machine or volume loses at most ~1 s of writes.
+- `fly.toml`: one machine (SQLite has one writer), auto-suspend, `/health` check, volume on `/data`.
+- With `CONTEXT_HUB_URL` set, `context-hub serve` becomes a local proxy to the server, so
+  harness configs don't change. The hooks and CLI also use the server instead of the local file.
+  Unset it to go back to local.
+- `docker run ... seed` copies an existing local DB into the bucket once; it refuses to
+  overwrite a bucket that already holds data (`seed --force` to replace it).
+
+**Check it end to end** (needs Docker; uses a local S3 server instead of R2):
+
+```bash
+docker build -t context-hub:dev . && bash deploy/test-restore.sh
+```
+
+It deletes a running container and checks that a fresh one restores everything from the
+bucket. Then it seeds a laptop DB and serves it.
+
 ## Tell agents without hooks to use it
 
 Harnesses without session hooks (OpenCode, Hermes) need one instruction. Put this in a global
@@ -197,7 +247,7 @@ uv run pytest
 ## Roadmap
 
 - ~~OAuth 2.1 on the HTTP transport, so claude.ai (web, mobile) and ChatGPT can connect~~ (done)
-- One-command deploy (Dockerfile + Fly.io/Render) for a stable public URL
+- ~~One-command deploy (Dockerfile, Litestream to R2, Fly.io)~~ (done)
 - Hosted multi-user mode (accounts, per-user DB, encryption at rest)
 - LLM-written session summaries in the SessionEnd hook (optional; today's capture costs no tokens)
 - Semantic search (embeddings) alongside FTS5

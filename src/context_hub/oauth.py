@@ -266,7 +266,7 @@ class ContextHubOAuthProvider:
         return self._issue(client.client_id, scopes or refresh_token.scopes, refresh_token.resource)
 
     async def load_access_token(self, token: str) -> AccessToken | None:
-        if self.static_token and hmac.compare_digest(token, self.static_token):
+        if self.static_token and hmac.compare_digest(token.encode(), self.static_token.encode()):
             return AccessToken(token=token, client_id="static-token", scopes=[], subject="owner")
         row = self._load_token(token, "access")
         if not row:
