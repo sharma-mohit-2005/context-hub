@@ -116,16 +116,63 @@ mcp_servers:
   "env": { "CONTEXT_HUB_SOURCE": "claude-desktop" } } } }
 ```
 
-### Remote (HTTP)
+### claude.ai (web, mobile) and ChatGPT: remote with OAuth
+
+These apps connect from their own servers, so context-hub needs a public HTTPS URL. Run it
+behind a tunnel (or on a small VM), and it acts as its own OAuth 2.1 authorization server.
+
+```
+claude.ai ──HTTPS──> tunnel ──> context-hub :8765
+   1. registers itself         (POST /register, RFC 7591 dynamic client registration)
+   2. sends you to /authorize  -> context-hub's consent page: owner password + Allow
+   3. gets a one-time code     -> /token with PKCE (S256) -> access token (1 h) + refresh token (30 d)
+```
+
+1. Set the owner password, which you type on the consent page each time you connect an app:
+
+   ```powershell
+   context-hub set-password
+   ```
+
+2. Get a public HTTPS URL that forwards to `http://127.0.0.1:8765`. For example, with a
+   [Cloudflare named tunnel](https://developers.cloudflare.com/cloudflare-one/connections/connect-networks/)
+   or `tailscale funnel 8765`. Quick tunnels (`cloudflared tunnel --url http://127.0.0.1:8765`)
+   work too, but their URL changes on every run, and every connected app then has to reconnect.
+
+3. Start the server with that URL:
+
+   ```powershell
+   context-hub serve --http --port 8765 --public-url https://ctx.example.com
+   ```
+
+4. Add `https://ctx.example.com/mcp` as a custom connector. In Claude that's
+   Settings → Connectors → Add custom connector; in ChatGPT, add an MCP connector in
+   developer mode. The consent page opens. Enter the owner password and click Allow.
+
+Manage connected apps:
+
+```powershell
+context-hub clients              # list connected apps
+context-hub revoke <client_id>   # sign one out
+context-hub set-password         # new password; signs every app out
+```
+
+**Security model:** single owner. Codes, access tokens and refresh tokens are stored only as
+SHA-256 hashes, and the password as a salted scrypt hash. Auth codes are single-use and expire
+after 5 min. Refresh tokens rotate on every use, and a refresh token works only for the
+client it was issued to. Five wrong passwords lock the consent page for 15 min. The consent
+page shows the host the app will return to, and it can't be framed (clickjacking).
+
+### Remote with a static token (scripts, other harnesses)
 
 ```powershell
 $env:CONTEXT_HUB_TOKEN = "<long random string>"
 context-hub serve --http --host 0.0.0.0 --port 8765
 ```
 
-The endpoint is `http://<host>:8765/mcp`, and clients send `Authorization: Bearer <token>`.
-The server refuses a non-local host if no token is set. claude.ai web/mobile and ChatGPT
-connectors need a public HTTPS URL **with OAuth**, which is not built yet (see Roadmap).
+Clients send `Authorization: Bearer <token>` to `http://<host>:8765/mcp`. The server refuses a
+non-local host with neither a token nor `--public-url`. With `--public-url`, the static token
+is accepted alongside OAuth.
 
 ## Tell agents without hooks to use it
 
@@ -149,7 +196,8 @@ uv run pytest
 
 ## Roadmap
 
-- OAuth 2.1 on the HTTP transport, so claude.ai (web, mobile) and ChatGPT can connect as a custom connector
+- ~~OAuth 2.1 on the HTTP transport, so claude.ai (web, mobile) and ChatGPT can connect~~ (done)
+- One-command deploy (Dockerfile + Fly.io/Render) for a stable public URL
 - Hosted multi-user mode (accounts, per-user DB, encryption at rest)
 - LLM-written session summaries in the SessionEnd hook (optional; today's capture costs no tokens)
 - Semantic search (embeddings) alongside FTS5

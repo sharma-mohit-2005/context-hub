@@ -25,9 +25,10 @@ Save durable context only: no secrets, no passwords, no raw logs.
 """
 
 
-def build_server(store: Store | None = None) -> MCPServer:
+def build_server(store: Store | None = None, **mcp_kwargs) -> MCPServer:
+    """Build the MCP server. Extra kwargs go to MCPServer (e.g. auth settings)."""
     store = store or Store()
-    mcp = MCPServer("context-hub", instructions=INSTRUCTIONS)
+    mcp = MCPServer("context-hub", instructions=INSTRUCTIONS, **mcp_kwargs)
 
     def _source(source: str | None) -> str:
         return (source or os.environ.get("CONTEXT_HUB_SOURCE") or "unknown").strip()
@@ -139,14 +140,49 @@ def build_server(store: Store | None = None) -> MCPServer:
     return mcp
 
 
-def run_http(host: str, port: int, token: str | None) -> None:
-    """Serve over Streamable HTTP (for remote clients), guarded by a bearer token."""
-    import uvicorn
+def build_http_app(host: str = "127.0.0.1", token: str | None = None, public_url: str | None = None,
+                   store: Store | None = None):
+    """The Streamable HTTP app (MCP at /mcp).
+
+    With `public_url` it runs an OAuth 2.1 authorization server, so claude.ai and ChatGPT can
+    connect as a custom connector; `token`, if set, is also accepted as a bearer token for
+    scripts and harnesses. Without `public_url`, `token` is the only way in.
+    """
     from starlette.middleware.base import BaseHTTPMiddleware
     from starlette.responses import JSONResponse
 
-    app = build_server().streamable_http_app(stateless_http=True, host=host)
+    store = store or Store()
+    if public_url:
+        from urllib.parse import urlparse
 
+        from mcp.server.auth.settings import AuthSettings, ClientRegistrationOptions, RevocationOptions
+        from mcp.server.transport_security import TransportSecuritySettings
+
+        from .oauth import ContextHubOAuthProvider, OAuthStore, add_login_routes
+
+        public_url = public_url.rstrip("/")
+        oauth_store = OAuthStore(store.db_path)
+        if not oauth_store.has_owner_password():
+            raise SystemExit("Set an owner password first: context-hub set-password")
+        provider = ContextHubOAuthProvider(oauth_store, public_url, static_token=token)
+        auth = AuthSettings(
+            issuer_url=public_url,
+            resource_server_url=f"{public_url}/mcp",
+            validate_token_resource=False,  # one server, one issuer: every token we issue is for us
+            client_registration_options=ClientRegistrationOptions(enabled=True),
+            revocation_options=RevocationOptions(enabled=True),
+        )
+        mcp = build_server(store, auth=auth, auth_server_provider=provider)
+        add_login_routes(mcp, provider)
+        public = urlparse(public_url)
+        security = TransportSecuritySettings(
+            enable_dns_rebinding_protection=True,
+            allowed_hosts=["127.0.0.1:*", "localhost:*", "[::1]:*", public.netloc],
+            allowed_origins=["http://127.0.0.1:*", "http://localhost:*", f"{public.scheme}://{public.netloc}"],
+        )
+        return mcp.streamable_http_app(stateless_http=True, host=host, transport_security=security)
+
+    app = build_server(store).streamable_http_app(stateless_http=True, host=host)
     if token:
         class BearerAuth(BaseHTTPMiddleware):
             async def dispatch(self, request, call_next):
@@ -156,6 +192,12 @@ def run_http(host: str, port: int, token: str | None) -> None:
 
         app.add_middleware(BearerAuth)
     elif host not in ("127.0.0.1", "localhost"):
-        raise SystemExit("Refusing to serve on a non-local host without CONTEXT_HUB_TOKEN set.")
+        raise SystemExit("Refusing to serve on a non-local host without CONTEXT_HUB_TOKEN or --public-url.")
+    return app
 
-    uvicorn.run(app, host=host, port=port, log_level="info")
+
+def run_http(host: str, port: int, token: str | None, public_url: str | None = None) -> None:
+    import uvicorn
+
+    uvicorn.run(build_http_app(host, token, public_url), host=host, port=port, log_level="info",
+                proxy_headers=True, forwarded_allow_ips="127.0.0.1")

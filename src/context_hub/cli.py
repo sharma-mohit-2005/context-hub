@@ -34,6 +34,15 @@ def main(argv: list[str] | None = None) -> int:
     s.add_argument("--http", action="store_true", help="Serve Streamable HTTP instead of stdio")
     s.add_argument("--host", default="127.0.0.1")
     s.add_argument("--port", type=int, default=8765)
+    s.add_argument("--public-url", default=os.environ.get("CONTEXT_HUB_PUBLIC_URL"),
+                   help="Public HTTPS URL of this server (e.g. your tunnel). Turns on OAuth for claude.ai/ChatGPT.")
+
+    s = sub.add_parser("set-password", help="Set the owner password used to approve OAuth clients")
+    s.add_argument("--stdin", action="store_true", help="Read the password from stdin instead of prompting")
+
+    sub.add_parser("clients", help="List OAuth clients (connected apps)")
+    s = sub.add_parser("revoke", help="Sign an OAuth client out (delete its tokens)")
+    s.add_argument("client_id")
 
     s = sub.add_parser("init", help="Create/attach a workspace and map the current folder to it")
     s.add_argument("slug")
@@ -71,7 +80,32 @@ def main(argv: list[str] | None = None) -> int:
         if args.db:
             os.environ["CONTEXT_HUB_DB"] = args.db
         from .server import run_http
-        run_http(args.host, args.port, os.environ.get("CONTEXT_HUB_TOKEN"))
+        run_http(args.host, args.port, os.environ.get("CONTEXT_HUB_TOKEN"), args.public_url)
+        return 0
+
+    if args.cmd in ("set-password", "clients", "revoke"):
+        from .oauth import OAuthStore
+        oauth = OAuthStore(Store(args.db).db_path)
+        if args.cmd == "set-password":
+            if args.stdin:
+                pw = sys.stdin.readline().rstrip("\r\n")
+            else:
+                import getpass
+                pw = getpass.getpass("New owner password: ")
+                if pw != getpass.getpass("Repeat it: "):
+                    print("error: passwords differ", file=sys.stderr)
+                    return 1
+            try:
+                oauth.set_owner_password(pw)
+            except ValueError as e:
+                print(f"error: {e}", file=sys.stderr)
+                return 1
+            print("Owner password set. Every connected OAuth client was signed out.")
+        elif args.cmd == "clients":
+            for c in oauth.list_clients():
+                print(f"{c['client_id']}  {c['name'] or '-':30} active grants: {c['active_grants']}")
+        else:
+            print(f"Revoked {oauth.revoke_client(args.client_id)} tokens.")
         return 0
 
     store = Store(args.db)
